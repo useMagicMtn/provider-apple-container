@@ -1,6 +1,6 @@
 [package]
 name = "magicmtn-provider-apple-container"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Apple Container sandbox provider for MagicMtn"
@@ -13,6 +13,7 @@ include = [
     "tests/**",
     "Cargo.toml",
     "Cargo.lock",
+    "SDK_REVISION",
     "README.md",
     "LICENSE",
     "CONTRIBUTING.md",
@@ -38,3 +39,6 @@ uuid = { version = "1.10.0", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
+
+[package.metadata.magicmtn]
+protocol-version = 5
