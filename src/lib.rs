@@ -32,9 +32,86 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use magicmtn_sdk::plugin::{ErrorCode, ProviderDiagnostics, ProviderError, ProviderFailure};
 use magicmtn_sdk::{
     BoxFuture, ExecResult, ProviderSandbox, SandboxBackend, SandboxState, ScpDirection,
 };
+
+fn failure(
+    reason: &str,
+    message: &str,
+    action: &str,
+    operation: &str,
+    exit_code: Option<i32>,
+) -> anyhow::Error {
+    let mut context = std::collections::BTreeMap::from([("operation".into(), operation.into())]);
+    if let Some(code) = exit_code {
+        context.insert("exit_code".into(), code.to_string());
+    }
+    ProviderFailure {
+        error: ProviderError {
+            code: ErrorCode::UpstreamUnavailable,
+            retryable: false,
+            message: message.into(),
+        },
+        diagnostics: ProviderDiagnostics {
+            reason: reason.into(),
+            action: Some(action.into()),
+            upstream_status: None,
+            retry_after_ms: None,
+            context,
+        },
+    }
+    .into()
+}
+fn diagnose(error: anyhow::Error, operation: &str) -> anyhow::Error {
+    if error.is::<ProviderFailure>() {
+        return error;
+    }
+    let (reason, message, action) = if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.kind() {
+            std::io::ErrorKind::NotFound => (
+                "prerequisite_missing",
+                "Apple Container prerequisite was not found",
+                "Check that Apple Container is installed and that the Dockerfile, image, or session still exists.",
+            ),
+            std::io::ErrorKind::PermissionDenied => (
+                "permission_denied",
+                "Apple Container host access was denied",
+                "Check permissions for the provider user, container service, and build context.",
+            ),
+            _ => (
+                "host_io_failed",
+                "Apple Container host operation failed",
+                "Inspect service health and sandbox state before retrying.",
+            ),
+        }
+    } else if error.is::<serde_json::Error>() {
+        (
+            "invalid_response",
+            "Apple Container returned an invalid response",
+            "Check the installed container CLI version and service health.",
+        )
+    } else {
+        (
+            "invalid_state_or_request",
+            "Apple Container request or sandbox state is invalid",
+            "Check the template, canonical session identity, pinned image and network, and execution limits.",
+        )
+    };
+    failure(reason, message, action, operation, None)
+}
+
+trait DiagnosticFuture<T>: std::future::Future<Output = Result<T>> + Send + Sized {
+    fn diagnosed<'a>(self, operation: &'static str) -> BoxFuture<'a, T>
+    where
+        Self: 'a,
+        T: Send + 'a,
+    {
+        Box::pin(async move { self.await.map_err(|error| diagnose(error, operation)) })
+    }
+}
+impl<T, F: std::future::Future<Output = Result<T>> + Send> DiagnosticFuture<T> for F {}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -84,7 +161,7 @@ impl AppleContainerProvider {
 }
 
 /// Run `container <args>` and return trimmed stdout, erroring on non-zero
-/// exit with stderr included.
+/// exit with a sanitized diagnostic.
 async fn run(args: &[&str]) -> Result<String> {
     run_cli(CLI, args).await
 }
@@ -98,11 +175,31 @@ async fn run_cli(cli: &str, args: &[&str]) -> Result<String> {
         .with_context(|| format!("failed to run `{CLI}` — is Apple Container installed?"))?;
 
     if !output.status.success() {
-        bail!(
-            "`{CLI} {}` failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let operation = args
+            .first()
+            .copied()
+            .filter(|op| {
+                matches!(
+                    *op,
+                    "system"
+                        | "list"
+                        | "inspect"
+                        | "stop"
+                        | "delete"
+                        | "image"
+                        | "run"
+                        | "build"
+                        | "exec"
+                )
+            })
+            .unwrap_or("runtime");
+        return Err(failure(
+            "cli_failed",
+            "Apple Container CLI operation failed",
+            "Inspect container system status and the selected image or sandbox. Check completion before retrying.",
+            operation,
+            output.status.code(),
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -171,7 +268,13 @@ async fn run_sh(script: &str) -> Result<()> {
         .await
         .context("failed to spawn `sh`")?;
     if !status.success() {
-        bail!("command failed ({status}): {script}");
+        return Err(failure(
+            "pipeline_failed",
+            "Apple Container transfer failed",
+            "Check host file-transfer prerequisites; inspect completion before retrying.",
+            "transfer",
+            status.code(),
+        ));
     }
     Ok(())
 }
@@ -231,133 +334,145 @@ impl SandboxBackend for AppleContainerProvider {
         &'a self,
         images: &'a std::collections::BTreeMap<String, magicmtn_sdk::image_registry::Image>,
     ) -> BoxFuture<'a, magicmtn_sdk::image_registry::PreparedImage> {
-        Box::pin(async move {
-            let platform = magicmtn_sdk::image_registry::local_platform()?;
-            let image = images
-                .get(platform)
-                .context("image does not support this computer's platform")?;
-            let reference = image.reference();
-            anyhow::ensure!(
-                image
-                    .digest
-                    .strip_prefix("sha256:")
-                    .is_some_and(|hash| hash.len() == 64
-                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())),
-                "invalid image digest"
-            );
-            Self::ensure_system_running().await?;
-            run(&["image", "pull", "--platform", platform, &reference]).await?;
-            run(&["run","--rm","--network","none","--entrypoint","/bin/sh",&reference,"-c",
-                "test -x /usr/local/bin/magicmtn-sandbox-agent && test -w /workspace && python3 -c 'import os;assert os.getuid()==10001 and os.getgid()==10001' && pi --version >/dev/null"]).await.context("image must include the MagicMtn sandbox runtime, Pi, and a writable /workspace for sandbox user 10001")?;
-            Ok(magicmtn_sdk::image_registry::PreparedImage {
-                image: image.clone(),
-                platform: platform.into(),
-                artifact: reference,
-                configuration: Default::default(),
-            })
-        })
-    }
-    fn status<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, SandboxState> {
-        Box::pin(async move { runtime_state(CLI, &sandbox.provider_id).await })
-    }
-    fn create<'a>(&'a self, template: &'a str) -> BoxFuture<'a, ProviderSandbox> {
-        Box::pin(async move {
-            if let Some(spec) = template.strip_prefix("image:") {
-                let (image, session) = spec
-                    .rsplit_once('|')
-                    .context("image template requires session identity")?;
-                let session = Uuid::parse_str(session).context("invalid session identity")?;
+        async move {
+                let platform = magicmtn_sdk::image_registry::local_platform()?;
+                let image = images.get(platform).ok_or_else(|| {
+                    failure(
+                        "image_platform_missing",
+                        "Image does not support this computer's platform",
+                        "Select an image with a manifest for this host platform.",
+                        "prepare_image",
+                        None,
+                    )
+                })?;
+                let reference = image.reference();
                 anyhow::ensure!(
-                    !image.is_empty()
-                        && !image.starts_with('-')
-                        && !image.contains(char::is_whitespace),
-                    "invalid image"
+                    image
+                        .digest
+                        .strip_prefix("sha256:")
+                        .is_some_and(|hash| hash.len() == 64
+                            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                    "invalid image digest"
                 );
                 Self::ensure_system_running().await?;
-                let name = format!("magicmtn-session-{session}");
-                let network = std::env::var("MAGICMTN_APPLE_CONTAINER_NETWORK")
-                    .unwrap_or_else(|_| "default".into());
-                validate_network(&network)?;
-                let mut args = vec![
-                    "run",
-                    "--detach",
-                    "--name",
-                    &name,
-                    "--network",
-                    &network,
-                    "--cpus",
-                    "1",
-                    "--memory",
-                    "512M",
-                    "--ulimit",
-                    "nproc=64:64",
-                    image,
-                    "/bin/sh",
-                    "-c",
-                    "while true; do sleep 3600; done",
-                ];
-                if network == "none" {
-                    args.insert(6, "--no-dns");
+                run(&["image", "pull", "--platform", platform, &reference]).await?;
+                run(&["run","--rm","--network","none","--entrypoint","/bin/sh",&reference,"-c",
+                "test -x /usr/local/bin/magicmtn-sandbox-agent && test -w /workspace && python3 -c 'import os;assert os.getuid()==10001 and os.getgid()==10001' && pi --version >/dev/null"]).await.context("image must include the MagicMtn sandbox runtime, Pi, and a writable /workspace for sandbox user 10001")?;
+                Ok(magicmtn_sdk::image_registry::PreparedImage {
+                    image: image.clone(),
+                    platform: platform.into(),
+                    artifact: reference,
+                    configuration: Default::default(),
+                })
+            }.diagnosed("prepare_image")
+    }
+    fn status<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, SandboxState> {
+        async move { runtime_state(CLI, &sandbox.provider_id).await }.diagnosed("status")
+    }
+    fn create<'a>(&'a self, template: &'a str) -> BoxFuture<'a, ProviderSandbox> {
+        async move {
+                if let Some(spec) = template.strip_prefix("image:") {
+                    let (image, session) = spec
+                        .rsplit_once('|')
+                        .context("image template requires session identity")?;
+                    let session = Uuid::parse_str(session).context("invalid session identity")?;
+                    anyhow::ensure!(
+                        !image.is_empty()
+                            && !image.starts_with('-')
+                            && !image.contains(char::is_whitespace),
+                        "invalid image"
+                    );
+                    Self::ensure_system_running().await?;
+                    let name = format!("magicmtn-session-{session}");
+                    let network = std::env::var("MAGICMTN_APPLE_CONTAINER_NETWORK")
+                        .unwrap_or_else(|_| "default".into());
+                    validate_network(&network)?;
+                    let mut args = vec![
+                        "run",
+                        "--detach",
+                        "--name",
+                        &name,
+                        "--network",
+                        &network,
+                        "--cpus",
+                        "1",
+                        "--memory",
+                        "512M",
+                        "--ulimit",
+                        "nproc=64:64",
+                        image,
+                        "/bin/sh",
+                        "-c",
+                        "while true; do sleep 3600; done",
+                    ];
+                    if network == "none" {
+                        args.insert(6, "--no-dns");
+                    }
+                    run(&args).await?;
+                    let identity = inspect_isolated(&name, image, None, &network).await?;
+                    return Ok(ProviderSandbox {
+                        provider_id: name,
+                        status: Some("running".into()),
+                        create_time_ms: Some(now_ms()),
+                        metadata: Some(
+                            json!({"provider":"apple-container","image":image,"image_identity":identity,"isolated":true,"network":network}),
+                        ),
+                    });
                 }
-                run(&args).await?;
-                let identity = inspect_isolated(&name, image, None, &network).await?;
-                return Ok(ProviderSandbox {
-                    provider_id: name,
-                    status: Some("running".into()),
-                    create_time_ms: Some(now_ms()),
-                    metadata: Some(
-                        json!({"provider":"apple-container","image":image,"image_identity":identity,"isolated":true,"network":network}),
-                    ),
-                });
-            }
-            let dockerfile = Path::new(template);
-            if !dockerfile.is_file() {
-                bail!("Dockerfile not found: {template}");
-            }
-            let context = dockerfile
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let dockerfile = dockerfile
-                .canonicalize()
-                .with_context(|| format!("failed to resolve Dockerfile path: {template}"))?;
+                let dockerfile = Path::new(template);
+                if !dockerfile.is_file() {
+                    return Err(failure(
+                        "template_not_found",
+                        "Apple Container Dockerfile was not found",
+                        "Supply an existing Dockerfile path or prepared image template.",
+                        "create",
+                        None,
+                    ));
+                }
+                let context = dockerfile
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let dockerfile = dockerfile
+                    .canonicalize()
+                    .with_context(|| format!("failed to resolve Dockerfile path: {template}"))?;
 
-            Self::ensure_system_running().await?;
+                Self::ensure_system_running().await?;
 
-            let short_id = Uuid::new_v4().simple().to_string();
-            let short_id = &short_id[..12];
-            let image = format!("magicmtn-{short_id}");
-            let name = format!("magicmtn-{short_id}");
+                let short_id = Uuid::new_v4().simple().to_string();
+                let short_id = &short_id[..12];
+                let image = format!("magicmtn-{short_id}");
+                let name = format!("magicmtn-{short_id}");
 
-            run(&[
-                "build",
-                "--tag",
-                &image,
-                "--file",
-                &dockerfile.to_string_lossy(),
-                &context.to_string_lossy(),
-            ])
-            .await
-            .context("image build failed")?;
-
-            run(&["run", "--detach", "--name", &name, &image])
+                run(&[
+                    "build",
+                    "--tag",
+                    &image,
+                    "--file",
+                    &dockerfile.to_string_lossy(),
+                    &context.to_string_lossy(),
+                ])
                 .await
-                .context("container run failed")?;
+                .context("image build failed")?;
 
-            Ok(ProviderSandbox {
-                provider_id: name.clone(),
-                status: Some("running".to_string()),
-                create_time_ms: Some(now_ms()),
-                metadata: Some(json!({
-                    "provider": "apple-container",
-                    "image": image,
-                })),
-            })
-        })
+                run(&["run", "--detach", "--name", &name, &image])
+                    .await
+                    .context("container run failed")?;
+
+                Ok(ProviderSandbox {
+                    provider_id: name.clone(),
+                    status: Some("running".to_string()),
+                    create_time_ms: Some(now_ms()),
+                    metadata: Some(json!({
+                        "provider": "apple-container",
+                        "image": image,
+                    })),
+                })
+            }.diagnosed("create")
     }
 
     fn ssh<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
+        async move {
             anyhow::ensure!(
                 !sandbox.provider_id.is_empty() && !sandbox.provider_id.starts_with('-'),
                 "invalid container identity"
@@ -406,11 +521,12 @@ impl SandboxBackend for AppleContainerProvider {
                 bail!("interactive session exited with {status}");
             }
             Ok(())
-        })
+        }
+        .diagnosed("ssh")
     }
 
     fn terminate<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, ()> {
-        Box::pin(async move { remove_container(CLI, &sandbox.provider_id).await })
+        async move { remove_container(CLI, &sandbox.provider_id).await }.diagnosed("terminate")
     }
 
     fn scp<'a>(
@@ -420,7 +536,7 @@ impl SandboxBackend for AppleContainerProvider {
         remote: &'a Path,
         direction: ScpDirection,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
+        async move {
             let id = shell_quote(&sandbox.provider_id);
             let local = shell_quote(&local.to_string_lossy());
             let remote = shell_quote(&remote.to_string_lossy());
@@ -433,7 +549,8 @@ impl SandboxBackend for AppleContainerProvider {
                 }
             };
             run_sh(&script).await
-        })
+        }
+        .diagnosed("scp")
     }
 
     fn exec<'a>(
@@ -442,14 +559,15 @@ impl SandboxBackend for AppleContainerProvider {
         command: &'a str,
         args: &'a [String],
     ) -> BoxFuture<'a, String> {
-        Box::pin(async move {
+        async move {
             if command.is_empty() {
                 return Err(anyhow!("command must not be empty"));
             }
             let mut full = vec!["exec", sandbox.provider_id.as_str(), command];
             full.extend(args.iter().map(String::as_str));
             run(&full).await
-        })
+        }
+        .diagnosed("exec")
     }
 
     fn exec_bounded<'a>(
@@ -460,7 +578,7 @@ impl SandboxBackend for AppleContainerProvider {
         timeout_ms: u64,
         max_output_bytes: usize,
     ) -> BoxFuture<'a, ExecResult> {
-        Box::pin(async move {
+        async move {
             anyhow::ensure!(
                 (1..=30_000).contains(&timeout_ms) && (1..=16_384).contains(&max_output_bytes),
                 "invalid exec limits"
@@ -529,7 +647,8 @@ impl SandboxBackend for AppleContainerProvider {
                     })
                 }
             }
-        })
+        }
+        .diagnosed("exec_bounded")
     }
 }
 
@@ -630,5 +749,29 @@ esac
             .prepare_image(&std::collections::BTreeMap::new())
             .await;
         assert!(result.unwrap_err().to_string().contains("platform"));
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[tokio::test]
+    async fn cli_failure_keeps_exit_code_without_arguments_or_stderr() {
+        let error = run_cli(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf private-stderr >&2; exit 17",
+                "private-argument",
+            ],
+        )
+        .await
+        .unwrap_err();
+        let failure = error.downcast_ref::<ProviderFailure>().unwrap();
+        failure.validate().unwrap();
+        assert_eq!(failure.diagnostics.reason, "cli_failed");
+        assert_eq!(failure.diagnostics.context["exit_code"], "17");
+        assert!(!serde_json::to_string(failure).unwrap().contains("private"));
+        assert!(!failure.error.retryable);
     }
 }
