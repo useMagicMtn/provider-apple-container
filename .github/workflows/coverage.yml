@@ -1,0 +1,58 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: provider
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: provider
+          persist-credentials: false
+      - name: Read SDK revision
+        id: sdk
+        run: echo "revision=$(cat SDK_REVISION)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: useMagicMtn/magicmtn
+          ref: ${{ steps.sdk.outputs.revision }}
+          path: magicmtn
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-llvm-cov@0.9.2
+      - name: Configure SDK
+        run: |
+          mkdir -p .cargo
+          printf '%s\n' '[patch.crates-io]' \
+            'magicmtn-sdk = { path = "../magicmtn/sdk/rust/magicmtn-sdk" }' \
+            'magicmtn-provider-framework = { path = "../magicmtn/sdk/rust/magicmtn-provider-framework" }' > .cargo/config.toml
+      - name: Collect Rust coverage
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --locked --no-report
+          cargo llvm-cov report --lcov --ignore-filename-regex '/tests/' --output-path coverage-rust.lcov
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          working-directory: provider
+          files: coverage-rust.lcov
+          disable_search: true
+          fail_ci_if_error: true
