@@ -222,6 +222,22 @@ async fn run_cli(cli: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Container identity from a list or inspect record. Apple Container 0.10
+/// moved it from the record root to `configuration.id`.
+fn record_id(record: &serde_json::Value) -> Option<&str> {
+    record["id"]
+        .as_str()
+        .or_else(|| record["configuration"]["id"].as_str())
+}
+
+/// Runtime state from a list or inspect record. Apple Container 0.10
+/// flattened `status.state` into a `status` string.
+fn record_state(record: &serde_json::Value) -> Option<&str> {
+    record["status"]
+        .as_str()
+        .or_else(|| record["status"]["state"].as_str())
+}
+
 fn listed_state(body: &str, id: &str) -> Result<SandboxState> {
     let records: serde_json::Value = serde_json::from_str(body)?;
     let records = records
@@ -229,12 +245,10 @@ fn listed_state(body: &str, id: &str) -> Result<SandboxState> {
         .context("invalid container list response")?;
     let mut state = None;
     for record in records {
-        let record_id = record["id"]
-            .as_str()
-            .context("missing container identity")?;
+        let record_id = record_id(record).context("missing container identity")?;
         if record_id == id {
             anyhow::ensure!(state.is_none(), "duplicate container identity");
-            state = Some(match record["status"]["state"].as_str() {
+            state = Some(match record_state(record) {
                 Some("running") => SandboxState::Running,
                 Some("stopped") => SandboxState::Stopped,
                 _ => bail!("container runtime state is unknown or transitioning"),
@@ -305,10 +319,20 @@ async fn inspect_isolated(
 ) -> anyhow::Result<Option<String>> {
     let body = run(&["inspect", id]).await?;
     let records: serde_json::Value = serde_json::from_str(&body)?;
-    let record = &records[0];
+    isolated_identity(&records[0], image, identity, network)
+}
+
+/// Verify that an inspected container is running, isolated, and still uses
+/// the pinned image, returning its image identity.
+fn isolated_identity(
+    record: &serde_json::Value,
+    image: &str,
+    identity: Option<&str>,
+    network: &str,
+) -> anyhow::Result<Option<String>> {
     let c = &record["configuration"];
     anyhow::ensure!(
-        record["status"]["state"] == "running"
+        record_state(record) == Some("running")
             && c["mounts"].as_array().is_some_and(Vec::is_empty)
             && matches_network(&c["networks"], network)
             && c["image"]["reference"]
@@ -765,8 +789,72 @@ mod tests {
             "[{}]",
             r#"[{"id":"test","status":{"state":"starting"}}]"#,
             r#"[{"id":"test","status":{"state":"running"}},{"id":"test","status":{"state":"stopped"}}]"#,
+            r#"[{"configuration":{"id":"test"},"status":"starting"}]"#,
         ] {
             assert!(listed_state(body, "test").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn inventory_accepts_flat_status_and_configuration_identity() {
+        assert_eq!(
+            listed_state(
+                r#"[{"configuration":{"id":"test"},"status":"running"}]"#,
+                "test"
+            )
+            .unwrap(),
+            SandboxState::Running
+        );
+        assert_eq!(
+            listed_state(
+                r#"[{"configuration":{"id":"test"},"status":"stopped"}]"#,
+                "test"
+            )
+            .unwrap(),
+            SandboxState::Stopped
+        );
+        assert_eq!(
+            listed_state(
+                r#"[{"configuration":{"id":"other"},"status":"running"}]"#,
+                "test"
+            )
+            .unwrap(),
+            SandboxState::Missing
+        );
+    }
+
+    #[test]
+    fn isolation_check_accepts_both_status_shapes() {
+        let record = |status: serde_json::Value| {
+            json!({
+                "status": status,
+                "configuration": {
+                    "mounts": [],
+                    "networks": [{"network": "default"}],
+                    "image": {
+                        "reference": "ghcr.io/example/image@sha256:abc",
+                        "descriptor": {"digest": "sha256:def"}
+                    }
+                }
+            })
+        };
+        for status in [json!("running"), json!({"state": "running"})] {
+            assert_eq!(
+                isolated_identity(
+                    &record(status),
+                    "image@sha256:abc",
+                    Some("sha256:def"),
+                    "default"
+                )
+                .unwrap()
+                .as_deref(),
+                Some("sha256:def")
+            );
+        }
+        for status in [json!("stopped"), json!({"state": "stopped"}), json!(null)] {
+            assert!(
+                isolated_identity(&record(status), "image@sha256:abc", None, "default").is_err()
+            );
         }
     }
 
