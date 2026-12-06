@@ -37,6 +37,24 @@ use magicmtn_sdk::{
     BoxFuture, ExecResult, ProviderSandbox, SandboxBackend, SandboxState, ScpDirection,
 };
 
+/// Disk bounds describe supported minimum-capacity requests against Apple's
+/// sparse root disk. The host applies its own allocation ceiling (100 GiB in
+/// MagicMtn core). The selected budget is recorded in sandbox metadata.
+pub fn computer_offerings() -> Vec<magicmtn_sdk::computer::ComputerOffering> {
+    use magicmtn_sdk::computer::{ComputerOffering, OperatingSystem};
+    [(1, 1), (2, 4), (2, 8), (4, 8)]
+        .into_iter()
+        .map(|(vcpu, ram_gib)| ComputerOffering {
+            id: format!("linux-{vcpu}cpu-{ram_gib}gib"),
+            os: OperatingSystem::Linux,
+            vcpu,
+            ram_mib: ram_gib * 1024,
+            min_disk_gib: 1,
+            max_disk_gib: 512,
+        })
+        .collect()
+}
+
 fn failure(
     reason: &str,
     message: &str,
@@ -329,6 +347,55 @@ fn validate_network(network: &str) -> Result<()> {
     Ok(())
 }
 
+async fn create_image(spec: &str, vcpu: u32, ram_mib: u32) -> Result<ProviderSandbox> {
+    let cpus = vcpu.to_string();
+    let memory = format!("{ram_mib}M");
+    let (image, session) = spec
+        .rsplit_once('|')
+        .context("image template requires session identity")?;
+    let session = Uuid::parse_str(session).context("invalid session identity")?;
+    anyhow::ensure!(
+        !image.is_empty() && !image.starts_with('-') && !image.contains(char::is_whitespace),
+        "invalid image"
+    );
+    AppleContainerProvider::ensure_system_running().await?;
+    let name = format!("magicmtn-session-{session}");
+    let network =
+        std::env::var("MAGICMTN_APPLE_CONTAINER_NETWORK").unwrap_or_else(|_| "default".into());
+    validate_network(&network)?;
+    let mut args = vec![
+        "run",
+        "--detach",
+        "--name",
+        &name,
+        "--network",
+        &network,
+        "--cpus",
+        &cpus,
+        "--memory",
+        &memory,
+        "--ulimit",
+        "nproc=64:64",
+        image,
+        "/bin/sh",
+        "-c",
+        "while true; do sleep 3600; done",
+    ];
+    if network == "none" {
+        args.insert(6, "--no-dns");
+    }
+    run(&args).await?;
+    let identity = inspect_isolated(&name, image, None, &network).await?;
+    Ok(ProviderSandbox {
+        provider_id: name,
+        status: Some("running".into()),
+        create_time_ms: Some(now_ms()),
+        metadata: Some(
+            json!({"provider":"apple-container","image":image,"image_identity":identity,"isolated":true,"network":network}),
+        ),
+    })
+}
+
 impl SandboxBackend for AppleContainerProvider {
     fn prepare_image<'a>(
         &'a self,
@@ -369,106 +436,82 @@ impl SandboxBackend for AppleContainerProvider {
     fn status<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, SandboxState> {
         async move { runtime_state(CLI, &sandbox.provider_id).await }.diagnosed("status")
     }
+    fn create_computer<'a>(
+        &'a self,
+        template: &'a str,
+        _ttl_seconds: u32,
+        allocation: &'a magicmtn_sdk::computer::ComputerAllocation,
+    ) -> BoxFuture<'a, ProviderSandbox> {
+        async move {
+            let shape = computer_offerings()
+                .into_iter()
+                .find(|o| o.supports(allocation))
+                .context("unsupported Apple Container computer allocation")?;
+            let spec = template
+                .strip_prefix("image:")
+                .context("computer offerings require a prepared image")?;
+            let mut sandbox = create_image(spec, shape.vcpu, shape.ram_mib).await?;
+            sandbox.metadata.as_mut().unwrap()["computer_allocation"] = json!(allocation);
+            Ok(sandbox)
+        }
+        .diagnosed("create")
+    }
     fn create<'a>(&'a self, template: &'a str) -> BoxFuture<'a, ProviderSandbox> {
         async move {
-                if let Some(spec) = template.strip_prefix("image:") {
-                    let (image, session) = spec
-                        .rsplit_once('|')
-                        .context("image template requires session identity")?;
-                    let session = Uuid::parse_str(session).context("invalid session identity")?;
-                    anyhow::ensure!(
-                        !image.is_empty()
-                            && !image.starts_with('-')
-                            && !image.contains(char::is_whitespace),
-                        "invalid image"
-                    );
-                    Self::ensure_system_running().await?;
-                    let name = format!("magicmtn-session-{session}");
-                    let network = std::env::var("MAGICMTN_APPLE_CONTAINER_NETWORK")
-                        .unwrap_or_else(|_| "default".into());
-                    validate_network(&network)?;
-                    let mut args = vec![
-                        "run",
-                        "--detach",
-                        "--name",
-                        &name,
-                        "--network",
-                        &network,
-                        "--cpus",
-                        "1",
-                        "--memory",
-                        "512M",
-                        "--ulimit",
-                        "nproc=64:64",
-                        image,
-                        "/bin/sh",
-                        "-c",
-                        "while true; do sleep 3600; done",
-                    ];
-                    if network == "none" {
-                        args.insert(6, "--no-dns");
-                    }
-                    run(&args).await?;
-                    let identity = inspect_isolated(&name, image, None, &network).await?;
-                    return Ok(ProviderSandbox {
-                        provider_id: name,
-                        status: Some("running".into()),
-                        create_time_ms: Some(now_ms()),
-                        metadata: Some(
-                            json!({"provider":"apple-container","image":image,"image_identity":identity,"isolated":true,"network":network}),
-                        ),
-                    });
-                }
-                let dockerfile = Path::new(template);
-                if !dockerfile.is_file() {
-                    return Err(failure(
-                        "template_not_found",
-                        "Apple Container Dockerfile was not found",
-                        "Supply an existing Dockerfile path or prepared image template.",
-                        "create",
-                        None,
-                    ));
-                }
-                let context = dockerfile
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let dockerfile = dockerfile
-                    .canonicalize()
-                    .with_context(|| format!("failed to resolve Dockerfile path: {template}"))?;
+            if let Some(spec) = template.strip_prefix("image:") {
+                return create_image(spec, 1, 512).await;
+            }
+            let dockerfile = Path::new(template);
+            if !dockerfile.is_file() {
+                return Err(failure(
+                    "template_not_found",
+                    "Apple Container Dockerfile was not found",
+                    "Supply an existing Dockerfile path or prepared image template.",
+                    "create",
+                    None,
+                ));
+            }
+            let context = dockerfile
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let dockerfile = dockerfile
+                .canonicalize()
+                .with_context(|| format!("failed to resolve Dockerfile path: {template}"))?;
 
-                Self::ensure_system_running().await?;
+            Self::ensure_system_running().await?;
 
-                let short_id = Uuid::new_v4().simple().to_string();
-                let short_id = &short_id[..12];
-                let image = format!("magicmtn-{short_id}");
-                let name = format!("magicmtn-{short_id}");
+            let short_id = Uuid::new_v4().simple().to_string();
+            let short_id = &short_id[..12];
+            let image = format!("magicmtn-{short_id}");
+            let name = format!("magicmtn-{short_id}");
 
-                run(&[
-                    "build",
-                    "--tag",
-                    &image,
-                    "--file",
-                    &dockerfile.to_string_lossy(),
-                    &context.to_string_lossy(),
-                ])
+            run(&[
+                "build",
+                "--tag",
+                &image,
+                "--file",
+                &dockerfile.to_string_lossy(),
+                &context.to_string_lossy(),
+            ])
+            .await
+            .context("image build failed")?;
+
+            run(&["run", "--detach", "--name", &name, &image])
                 .await
-                .context("image build failed")?;
+                .context("container run failed")?;
 
-                run(&["run", "--detach", "--name", &name, &image])
-                    .await
-                    .context("container run failed")?;
-
-                Ok(ProviderSandbox {
-                    provider_id: name.clone(),
-                    status: Some("running".to_string()),
-                    create_time_ms: Some(now_ms()),
-                    metadata: Some(json!({
-                        "provider": "apple-container",
-                        "image": image,
-                    })),
-                })
-            }.diagnosed("create")
+            Ok(ProviderSandbox {
+                provider_id: name.clone(),
+                status: Some("running".to_string()),
+                create_time_ms: Some(now_ms()),
+                metadata: Some(json!({
+                    "provider": "apple-container",
+                    "image": image,
+                })),
+            })
+        }
+        .diagnosed("create")
     }
 
     fn ssh<'a>(&'a self, sandbox: &'a ProviderSandbox) -> BoxFuture<'a, ()> {
@@ -655,6 +698,45 @@ impl SandboxBackend for AppleContainerProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn computer_selection_validates_before_invoking_the_runtime() {
+        use magicmtn_sdk::computer::ComputerAllocation;
+        let provider = AppleContainerProvider::new();
+        for allocation in [
+            ComputerAllocation {
+                offering_id: "linux-1cpu-1gib".into(),
+                disk_gib: 513,
+            },
+            ComputerAllocation {
+                offering_id: "unknown".into(),
+                disk_gib: 512,
+            },
+        ] {
+            let error = provider
+                .create_computer("image:test", 60, &allocation)
+                .await
+                .unwrap_err();
+            let failure = error.downcast_ref::<ProviderFailure>().unwrap();
+            assert_eq!(failure.diagnostics.reason, "invalid_state_or_request");
+            assert_eq!(failure.diagnostics.context["operation"], "create");
+        }
+        let allocation = ComputerAllocation {
+            offering_id: "linux-1cpu-1gib".into(),
+            disk_gib: 10,
+        };
+        let error = provider
+            .create_computer("/tmp/Dockerfile", 60, &allocation)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<ProviderFailure>()
+                .unwrap()
+                .diagnostics
+                .reason,
+            "invalid_state_or_request"
+        );
+    }
     #[test]
     fn network_policy_is_explicit_and_pinned() {
         assert!(matches_network(&json!([]), "none"));

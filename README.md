@@ -33,15 +33,34 @@ Install the provider from the MagicMtn Registry.
 magic provider install apple-container
 ```
 
+## Computer offerings
+
+The provider advertises these Linux configurations. macOS runs the host service.
+
+| vCPU | RAM   | Disk budget |
+| ---- | ----- | ----------- |
+| 1    | 1 GiB | 5–100 GiB   |
+| 2    | 4 GiB | 5–100 GiB   |
+| 2    | 8 GiB | 5–100 GiB   |
+| 4    | 8 GiB | 5–100 GiB   |
+
+MagicMtn applies its 100 GiB ceiling to disk selection. Apple Container uses a sparse root disk, so host disk space is allocated as data is written.
+
 ## Run a sandbox
 
 Run `magic server start` in one terminal. In a second terminal, prepare Canonical and create a sandbox. Substitute its returned ID in the remaining commands.
 
 ```sh
 magic --local images prepare canonical --provider apple-container
-magic --local computer new
+magic --local computer new --provider apple-container
 magic --local computer exec SANDBOX_ID -- /bin/echo hello
 magic --local computer terminate SANDBOX_ID --yes
+```
+
+To select 2 vCPUs, 4 GiB of RAM, and a minimum disk budget of 20 GiB, run:
+
+```sh
+magic --local computer new --provider apple-container --vcpu 2 --ram 4 --disk 20
 ```
 
 Open a local sandbox shell with `magic --local computer ssh SANDBOX_ID`. Type `exit` to return to your Mac. The sandbox keeps running.
