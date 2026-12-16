@@ -12,7 +12,8 @@ async fn main() -> Result<()> {
         Terminate,
         Exec,
         ExecBounded,
-    ]);
+    ])
+    .with_egress();
     capabilities.computer_offerings = magicmtn_provider_apple_container::computer_offerings();
     magicmtn_provider_framework::run_sandbox(
         "apple-container",

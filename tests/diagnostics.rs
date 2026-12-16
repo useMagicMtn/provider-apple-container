@@ -18,6 +18,7 @@ fn structured_local_errors_and_legacy_dispatch_remain_compatible() {
         for (i, operation) in [
             Operation::Describe,
             Operation::SandboxCreate {
+                egress: magicmtn_sdk::computer::EgressPolicy::Unrestricted,
                 template: "/private/nonexistent-private-template/Dockerfile".into(),
                 ttl_seconds: None,
             },
@@ -77,6 +78,7 @@ fn offerings_are_discovered_and_invalid_disk_is_rejected_before_launch() {
     for (i, operation) in [
         Operation::Describe,
         Operation::ComputerCreate {
+            egress: magicmtn_sdk::computer::EgressPolicy::Unrestricted,
             template: "image:test|00000000-0000-0000-0000-000000000000".into(),
             ttl_seconds: 60,
             allocation: ComputerAllocation {
@@ -119,6 +121,7 @@ fn offerings_are_discovered_and_invalid_disk_is_rejected_before_launch() {
     assert_eq!(manifest.capabilities.computer_offerings.len(), 4);
     for disk_gib in [5, 10, 100] {
         assert!(manifest.capabilities.supports(&Operation::ComputerCreate {
+            egress: magicmtn_sdk::computer::EgressPolicy::Unrestricted,
             template: "image:test".into(),
             ttl_seconds: 60,
             allocation: ComputerAllocation {

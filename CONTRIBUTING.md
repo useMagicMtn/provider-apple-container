@@ -1,11 +1,11 @@
 # Contributing
 
-Build with a current stable Rust toolchain and a sibling `magicmtn` checkout at the revision in [SDK_REVISION](SDK_REVISION). Create an ignored `.cargo/config.toml` with these SDK paths. Adjust them for your checkout layout.
+Build with a current stable Rust toolchain and a sibling `provider-sdk` checkout at the revision in [SDK_REVISION](SDK_REVISION). Create an ignored `.cargo/config.toml` with these SDK paths. Adjust them for your checkout layout.
 
 ```toml
 [patch.crates-io]
-magicmtn-sdk = { path = "../magicmtn/sdk/rust/magicmtn-sdk" }
-magicmtn-provider-framework = { path = "../magicmtn/sdk/rust/magicmtn-provider-framework" }
+magicmtn-sdk = { path = "../provider-sdk/rust/magicmtn-sdk" }
+magicmtn-provider-framework = { path = "../provider-sdk/rust/magicmtn-provider-framework" }
 ```
 
 Run the checks from the provider checkout.

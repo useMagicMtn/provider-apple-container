@@ -27,9 +27,9 @@ jobs:
         run: echo "revision=$(cat SDK_REVISION)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          repository: useMagicMtn/magicmtn
+          repository: useMagicMtn/provider-sdk
           ref: ${{ steps.sdk.outputs.revision }}
-          path: magicmtn
+          path: provider-sdk
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -41,8 +41,8 @@ jobs:
         run: |
           mkdir -p .cargo
           printf '%s\n' '[patch.crates-io]' \
-            'magicmtn-sdk = { path = "../magicmtn/sdk/rust/magicmtn-sdk" }' \
-            'magicmtn-provider-framework = { path = "../magicmtn/sdk/rust/magicmtn-provider-framework" }' > .cargo/config.toml
+            'magicmtn-sdk = { path = "../provider-sdk/rust/magicmtn-sdk" }' \
+            'magicmtn-provider-framework = { path = "../provider-sdk/rust/magicmtn-provider-framework" }' > .cargo/config.toml
       - name: Collect Rust coverage
         run: |
           cargo llvm-cov clean --workspace

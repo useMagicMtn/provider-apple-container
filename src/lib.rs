@@ -465,7 +465,13 @@ impl SandboxBackend for AppleContainerProvider {
         template: &'a str,
         _ttl_seconds: u32,
         allocation: &'a magicmtn_sdk::computer::ComputerAllocation,
+        egress: &'a magicmtn_sdk::computer::EgressPolicy,
     ) -> BoxFuture<'a, ProviderSandbox> {
+        if !matches!(egress, magicmtn_sdk::computer::EgressPolicy::Unrestricted) {
+            return Box::pin(async {
+                anyhow::bail!("this provider cannot enforce restricted egress")
+            });
+        }
         async move {
             let shape = computer_offerings()
                 .into_iter()
@@ -480,7 +486,16 @@ impl SandboxBackend for AppleContainerProvider {
         }
         .diagnosed("create")
     }
-    fn create<'a>(&'a self, template: &'a str) -> BoxFuture<'a, ProviderSandbox> {
+    fn create<'a>(
+        &'a self,
+        template: &'a str,
+        egress: &'a magicmtn_sdk::computer::EgressPolicy,
+    ) -> BoxFuture<'a, ProviderSandbox> {
+        if !matches!(egress, magicmtn_sdk::computer::EgressPolicy::Unrestricted) {
+            return Box::pin(async {
+                anyhow::bail!("this provider cannot enforce restricted egress")
+            });
+        }
         async move {
             if let Some(spec) = template.strip_prefix("image:") {
                 return create_image(spec, 1, 512).await;
@@ -737,7 +752,12 @@ mod tests {
             },
         ] {
             let error = provider
-                .create_computer("image:test", 60, &allocation)
+                .create_computer(
+                    "image:test",
+                    60,
+                    &allocation,
+                    &magicmtn_sdk::computer::EgressPolicy::Unrestricted,
+                )
                 .await
                 .unwrap_err();
             let failure = error.downcast_ref::<ProviderFailure>().unwrap();
@@ -749,7 +769,12 @@ mod tests {
             disk_gib: 10,
         };
         let error = provider
-            .create_computer("/tmp/Dockerfile", 60, &allocation)
+            .create_computer(
+                "/tmp/Dockerfile",
+                60,
+                &allocation,
+                &magicmtn_sdk::computer::EgressPolicy::Unrestricted,
+            )
             .await
             .unwrap_err();
         assert_eq!(
