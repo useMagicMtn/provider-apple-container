@@ -13,7 +13,6 @@ include = [
     "tests/**",
     "Cargo.toml",
     "Cargo.lock",
-    "SDK_REVISION",
     "README.md",
     "LICENSE",
     "CONTRIBUTING.md",
