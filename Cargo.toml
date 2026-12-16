@@ -1,6 +1,6 @@
 [package]
 name = "magicmtn-provider-apple-container"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "Apache-2.0"
 description = "Apple Container sandbox provider for MagicMtn"
@@ -14,6 +14,7 @@ include = [
     "Cargo.toml",
     "Cargo.lock",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "CONTRIBUTING.md",
     ".github/assets/*.svg",
