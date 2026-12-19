@@ -448,7 +448,7 @@ impl SandboxBackend for AppleContainerProvider {
                 Self::ensure_system_running().await?;
                 run(&["image", "pull", "--platform", platform, &reference]).await?;
                 run(&["run","--rm","--network","none","--entrypoint","/bin/sh",&reference,"-c",
-                "test -x /usr/local/bin/magicmtn-sandbox-agent && test -w /workspace && python3 -c 'import os;assert os.getuid()==10001 and os.getgid()==10001' && pi --version >/dev/null"]).await.context("image must include the MagicMtn sandbox runtime, Pi, and a writable /workspace for sandbox user 10001")?;
+                "test -x /usr/local/bin/magicmtn-sandbox-agent && test -w /computer && python3 -c 'import os;assert os.getuid()==10001 and os.getgid()==10001' && pi --version >/dev/null"]).await.context("image must include the MagicMtn sandbox runtime, Pi, and a writable /computer for sandbox user 10001")?;
                 Ok(magicmtn_sdk::image_registry::PreparedImage {
                     image: image.clone(),
                     platform: platform.into(),
